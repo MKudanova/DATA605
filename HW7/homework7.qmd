@@ -1,0 +1,241 @@
+---
+title: "Homework 7: Food Delivery Optimization"
+author: "Madina Kudanova"
+format:
+  html:
+    embed-resources: true
+    code-fold: false
+execute:
+  echo: true
+  warning: true
+---
+
+
+## Setup
+
+```{r}
+
+options(digits = 6)
+ops_file <- 'delivery_operations.csv'
+eff_file <- 'delivery_efficiency.csv'
+ops <- read.csv(ops_file)
+eff <- read.csv(eff_file)
+stopifnot(all(c('Drivers','Vehicles','Zones','DailyCost') %in% names(ops)),
+          all(c('Drivers','AverageDeliveryMinutes') %in% names(eff)))
+ops <- na.omit(ops[,c('Drivers','Vehicles','Zones','DailyCost')])
+eff <- na.omit(eff[,c('Drivers','AverageDeliveryMinutes')])
+stopifnot(all(eff$Drivers > 0), nrow(ops)>=4, nrow(eff)>=3)
+```
+
+## Part A: Univariate analysis
+
+A reciprocal model captures diminishing returns: $T(d)=a+b/d$. Its derivative is $T'(d)=-b/d^2$, measured in minutes per additional driver.
+
+```{r}
+# A reciprocal curve models diminishing returns: T(d) = a + b/d.
+# Its first derivative is T'(d) = -b/d^2, in minutes per extra driver.
+cat('\nPART A: Delivery efficiency\n')
+fit_time <- lm(AverageDeliveryMinutes ~ I(1/Drivers), data=eff)
+print(summary(fit_time))
+a <- unname(coef(fit_time)[1]); b <- unname(coef(fit_time)[2])
+T <- function(d) a+b/d
+dT <- function(d) -b/d^2
+d2T <- function(d) 2*b/d^3
+cat(sprintf('T(d) = %.4f + %.4f/d; T\'(d) = %.4f/d^2\n',a,b,-b))
+d <- seq(min(eff$Drivers),max(eff$Drivers),length.out=300)
+plot(eff$Drivers,eff$AverageDeliveryMinutes,pch=19,xlab='Drivers',
+     ylab='Average delivery time (minutes)',main='Drivers and delivery time')
+lines(d,T(d),col='steelblue',lwd=2)
+plot(d,dT(d),type='l',lwd=2,col='steelblue',xlab='Drivers',
+     ylab='Minutes per additional driver',main='Marginal effect of adding drivers')
+abline(h=0,lty=2)
+# Compare adjacent observed driver levels by average predicted rate of change.
+u <- sort(unique(eff$Drivers))
+intervals <- data.frame(From=head(u,-1),To=tail(u,-1))
+intervals$MinutesPerDriver <- diff(T(u))/diff(u)
+intervals$ObservedMinutesPerDriver <- diff(eff$AverageDeliveryMinutes[order(eff$Drivers)])/diff(u)
+print(intervals)
+cat("Observed greatest improvement: 12 to 15 drivers, 2 minutes per additional driver.\n")
+cat("Observed delivery time plateaus at 28 minutes from 28 drivers onward.\n")
+best <- intervals[which.min(intervals$MinutesPerDriver),]
+if (b>0) {
+  cat(sprintf('Greatest modeled improvement: %g to %g drivers (%.3f minutes saved per extra driver).\n',best$From,best$To,-best$MinutesPerDriver))
+  cat('The derivative becomes less negative as staffing increases: diminishing returns.\n')
+} else cat('The fitted curve does not support decreasing delivery time.\n')
+```
+
+The fitted curve is approximately $T(d)=18.2892+280.542/d$. Its steepest observed-range interval is 10–12 drivers (2.34 predicted minutes saved per additional driver). The raw data instead show the largest adjacent improvement at 12–15 drivers (2 minutes per driver). Delivery time plateaus at 28 minutes for 28–35 drivers. The smooth model does not reproduce the plateau exactly.
+
+The second derivative is $T''(d)=2b/d^3=561.084/d^3>0$ for positive driver counts. Therefore, the curve is convex: delivery time decreases, but each additional driver provides a smaller marginal improvement. The model has an in-sample $R^2$ of approximately 0.979.
+
+## Part B: Multivariate modeling
+
+The cost model is $C(d,v,z)=2176.70+246.11d-56.91v+188.49z$. The partial derivatives are its three slope coefficients, in dollars per additional unit, holding the other variables constant. Numerical central differences verify these derivatives.
+
+```{r}
+# C(d,v,z) = beta0 + beta1*d + beta2*v + beta3*z.
+# Each partial derivative equals its corresponding regression coefficient.
+cat('\nPART B: Daily cost model\n')
+fit_cost <- lm(DailyCost ~ Drivers + Vehicles + Zones,data=ops)
+print(summary(fit_cost))
+print(cor(ops[,c("Drivers","Vehicles","Zones")]))
+X <- model.matrix(fit_cost)
+beta <- coef(fit_cost)
+stopifnot(!anyNA(beta))
+print(beta)
+C <- function(x) as.numeric(beta[1] + sum(beta[-1]*x))
+grad <- function(x) unname(beta[-1])
+vars <- c('Drivers','Vehicles','Zones')
+x0 <- colMeans(ops[,vars])
+h <- 0.0001
+numeric_grad <- sapply(1:3,function(i) {
+  step <- rep(0,3); step[i] <- h
+  (C(x0+step)-C(x0-step))/(2*h)
+})
+print(data.frame(Variable=vars,Analytical=grad(x0),Numerical=numeric_grad))
+for (i in 1:3) cat(sprintf('One additional unit of %s changes predicted daily cost by $%.2f, holding the other variables constant.\n',vars[i],beta[i+1]))
+cat('These are model associations, not causal estimates. Correlated predictors may make separate effects unstable.\n')
+plot(ops$DailyCost,as.vector(X %*% beta),pch=19,xlab='Observed daily cost ($)',ylab='Predicted daily cost ($)',main='Observed versus predicted cost')
+abline(0,1,col='steelblue',lwd=2)
+```
+
+The model explains approximately 99.65% of observed cost variation. However, all predictor correlations exceed 0.99. This multicollinearity makes individual coefficients unstable. In particular, the negative vehicle coefficient should not be interpreted causally.
+
+### Multicollinearity diagnostic
+
+The variance inflation factor (VIF) measures how strongly a predictor is explained by the remaining predictors. Large values indicate unstable individual coefficient estimates.
+
+```{r}
+vif <- sapply(vars, function(variable) {
+  auxiliary <- lm(reformulate(setdiff(vars, variable), response = variable), data = ops)
+  1 / (1 - summary(auxiliary)$r.squared)
+})
+knitr::kable(data.frame(Predictor = vars, VIF = round(vif, 2)), row.names = FALSE)
+```
+
+The high VIF values reinforce the correlation-based warning. The cost model is useful for illustrating calculus, but its coefficients should not be treated as independent causal costs.
+
+## Part C: Optimization
+
+### Scenario 1: Independent operational bounds
+
+Projected gradient descent updates the decision vector using $x_{k+1}=P(x_k-\alpha\nabla C(x_k))$, where $P$ clips each decision variable to its observed range. The learning rate is 0.01. These independent bounds are an illustrative assumption, not actual business constraints.
+
+```{r}
+# Minimize cost inside observed ranges, assuming each observed minimum
+# is an acceptable operational lower bound. This is an illustrative constraint,
+# not a confirmed service requirement. Linear costs have constant gradients.
+# Update: x_new = project(x_old - learning_rate * gradient).
+cat('\nPART C: Optimization\n')
+lower <- sapply(ops[,vars],min); upper <- sapply(ops[,vars],max)
+project <- function(x) pmax(lower,pmin(upper,x))
+x <- x0; lr <- 0.01; tol <- 1e-8; max_iter <- 100000
+history <- C(x); converged <- FALSE
+for (i in seq_len(max_iter)) {
+  next_x <- project(x-lr*grad(x))
+  history <- c(history,C(next_x))
+  if (max(abs(next_x-x)) < tol) { x <- next_x; converged <- TRUE; break }
+  x <- next_x
+}
+# Verify against the exact box-constrained minimum of an affine function.
+exact <- ifelse(beta[-1]>=0,lower,upper)
+cat('Converged:',converged,'; iterations:',i,'\n')
+print(data.frame(Variable=vars,Start=x0,Minimum=lower,Maximum=upper,Optimized=x,ExactCheck=exact))
+cat(sprintf('Initial predicted cost: $%.2f\nOptimized predicted cost: $%.2f\nExact box minimum: $%.2f\nPredicted savings: $%.2f\n',C(x0),C(x),C(exact),C(x0)-C(x)))
+cat('Absolute optimality gap:',abs(C(x)-C(exact)),'\n')
+plot(seq_along(history)-1,history,type='l',lwd=2,col='steelblue',
+     xlab='Iteration',ylab='Predicted daily cost ($)',main='Gradient descent convergence')
+cat(sprintf('Predicted delivery time at optimized staffing: %.2f minutes.\n',T(x[1])))
+cat('Business recommendation: balance costs against delivery-time targets, vehicle capacity and zone coverage before implementing the solution. Independent bounds do not guarantee a feasible joint operating configuration.\n')
+cat('Machine learning: gradient descent updates model parameters in the direction opposite the gradient to reduce a loss function, such as mean squared error. Here the decision variables are operational quantities rather than model weights.\n')
+cat('Limitations: validate the curve and cost model with additional data; avoid extrapolation; investigate multicollinearity and impose actual service constraints. A linear objective reaches a boundary rather than an interior stationary minimum.\n')
+# Compare the mathematical optimum with actual observed configurations.
+cat("Lowest observed cost configuration:\n")
+print(ops[which.min(ops$DailyCost),])
+cat("Lowest observed cost configuration meeting a 30-minute delivery target (illustrative):\n")
+joined <- merge(ops, eff, by="Drivers")
+feasible <- subset(joined, AverageDeliveryMinutes <= 30)
+print(feasible[which.min(feasible$DailyCost),])
+cat("The negative vehicle coefficient is not evidence that buying vehicles saves money.\n")
+cat("The box optimum combines 10 drivers and 28 vehicles, unlike observed operations.\n")
+```
+
+The mathematical box-constrained minimum is 10 drivers, 28 vehicles, and 4 zones, with predicted cost $3,798.25. This combination is not observed in the data and may be operationally infeasible. The cheapest observed configuration costs $5,200 (10 drivers, 8 vehicles, 4 zones), but takes 46 minutes on average. If management sets an illustrative 30-minute target, the cheapest observed qualifying configuration is 22 drivers, 18 vehicles, and 8 zones at $8,100 per day.
+
+### Scenario 2: Service-constrained expansion
+
+The first scenario permits combinations unlike those observed. For a second scenario, assume a maximum modeled delivery time of 30 minutes, with vehicles and zones expanding in proportion to drivers. The ratios are estimated from the supplied operational data using regressions through the origin. These relationships are planning assumptions, not confirmed operating requirements.
+
+Let $v=r_vd$ and $z=r_zd$. Substituting into the original cost model gives
+
+$$G(d)=\beta_0+(\beta_1+r_v\beta_2+r_z\beta_3)d.$$
+
+By the chain rule, $G'(d)=\beta_1+r_v\beta_2+r_z\beta_3$. The service constraint $a+b/d\leq 30$ implies $d\geq b/(30-a)$. We also restrict all three quantities to their observed ranges.
+
+```{r}
+rv <- unname(coef(lm(Vehicles ~ Drivers - 1, data = ops)))
+rz <- unname(coef(lm(Zones ~ Drivers - 1, data = ops)))
+target <- 30
+stopifnot(b > 0, target > a)
+min_d <- max(lower[1], lower[2]/rv, lower[3]/rz, b/(target-a))
+max_d <- min(upper[1], upper[2]/rv, upper[3]/rz)
+stopifnot(min_d <= max_d)
+G <- function(d) C(c(d, rv*d, rz*d))
+dG <- beta[2] + rv*beta[3] + rz*beta[4]
+# Projected gradient descent along the proportional expansion path.
+staff <- unname(max_d)
+service_history <- G(staff)
+for (j in seq_len(1000)) {
+  next_staff <- max(min_d, min(max_d, staff - 0.01*dG))
+  service_history <- c(service_history, G(next_staff))
+  if (abs(next_staff-staff) < 1e-8) {
+    staff <- next_staff
+    break
+  }
+  staff <- next_staff
+}
+exact_staff <- if (dG >= 0) min_d else max_d
+stopifnot(abs(G(staff)-G(exact_staff)) < 1e-6)
+print(c(VehicleRatio = rv, ZoneRatio = rz, MinimumDrivers = unname(min_d),
+        Gradient = unname(dG), Iterations = j))
+plot(seq_along(service_history)-1, service_history, type = 'l',
+     col = 'steelblue', lwd = 2, xlab = 'Iteration',
+     ylab = 'Predicted daily cost ($)', main = 'Service-constrained convergence')
+```
+
+Drivers, vehicles and zones must be integers in practice. To translate the continuous solution into an implementable candidate, enumerate whole driver counts and round the proportional vehicle and zone requirements upward. Then check the service and capacity constraints and select the lowest predicted cost among those candidates. This discrete check is separate from gradient descent.
+
+```{r}
+counts <- seq(ceiling(min_d), floor(max_d))
+candidates <- data.frame(Drivers = counts, Vehicles = ceiling(rv*counts),
+                         Zones = ceiling(rz*counts))
+candidates$Minutes <- T(candidates$Drivers)
+candidates <- subset(candidates, Minutes <= target & Vehicles <= Drivers &
+                     Vehicles >= lower[2] & Vehicles <= upper[2] &
+                     Zones >= lower[3] & Zones <= upper[3])
+candidates$Cost <- apply(candidates[, vars], 1, C)
+stopifnot(nrow(candidates) > 0)
+integer_best <- candidates[which.min(candidates$Cost), ]
+observed_best <- feasible[which.min(feasible$DailyCost), ]
+comparison <- data.frame(
+  Scenario = c('Independent bounds (modeled)', 'Proportional path (continuous)',
+               'Proportional path (integer)', '30-minute observed option'),
+  Drivers = c(x[1], staff, integer_best$Drivers, observed_best$Drivers),
+  Vehicles = c(x[2], rv*staff, integer_best$Vehicles, observed_best$Vehicles),
+  Zones = c(x[3], rz*staff, integer_best$Zones, observed_best$Zones),
+  Minutes = c(T(x[1]), T(staff), integer_best$Minutes, observed_best$AverageDeliveryMinutes),
+  DailyCost = c(C(x), G(staff), integer_best$Cost, observed_best$DailyCost))
+knitr::kable(comparison, digits = 2, row.names = FALSE)
+plot(joined$AverageDeliveryMinutes, joined$DailyCost, pch = 19,
+     col = 'steelblue', xlab = 'Observed delivery time (minutes)',
+     ylab = 'Observed daily cost ($)', main = 'Cost versus delivery efficiency')
+abline(v = target, lty = 2)
+points(observed_best$AverageDeliveryMinutes, observed_best$DailyCost,
+       pch = 19, col = 'firebrick', cex = 1.6)
+```
+
+The proportional scenario avoids the extreme vehicle-to-driver imbalance. Its integer candidate is an estimate, not a measured operating cost. The observed alternative of 22 drivers, 18 vehicles and 8 zones costs $8,100 and achieved 30 minutes in the supplied data. Compared with the cheapest observed operation, it costs $2,900 more per day and reduces average delivery time by 16 minutes (34.8%). The modeled and observed service thresholds differ because the reciprocal model is an approximation. Joining the datasets by driver count assumes the corresponding records are comparable; the data do not establish that they were measured under identical conditions.
+
+## Conclusion
+
+The business should optimize costs subject to service targets, vehicle utilization, and required zone coverage. The observed 28-minute plateau suggests that expanding beyond 28 drivers may not improve average delivery time under the observed conditions. In machine learning, gradient descent similarly minimizes an objective, usually a loss function over model parameters. Here it minimizes predicted operating costs over decision variables instead. The observed 30-minute option is a more defensible starting point for management than the independent-bound optimum. Actual zone demand, fleet capacity and service requirements must be confirmed before implementing any modeled solution.
